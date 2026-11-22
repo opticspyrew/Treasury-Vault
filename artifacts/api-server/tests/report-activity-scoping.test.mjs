@@ -1,3 +1,4 @@
+import { requireTestApi } from "./isolated-database.mjs";
 // Tests guarding per-case activity scoping on the case report endpoint
 // GET /api/public/refunds/reports/:reference (which also backs the AI case
 // narrative at POST /api/public/refunds/ai/report/:reference).
@@ -23,7 +24,7 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { pool } from "@workspace/db";
 
-const BASE = process.env.API_BASE_URL ?? "http://localhost:8080/api";
+const BASE = requireTestApi();
 
 const createdUserIds = [];
 const createdEmails = [];

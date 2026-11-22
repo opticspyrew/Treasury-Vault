@@ -1,3 +1,4 @@
+import "./isolated-database.mjs";
 // Residue guardrail: proves the test suites leave no leftover accounts.
 //
 // The integration suites (social-disconnect, kyc-flow, ...) create users and
@@ -34,7 +35,7 @@ const PACKAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // The email prefixes the tracked suites use for the accounts they create.
 // social-disconnect.test.mjs -> social-<rnd>@example.com
 // kyc-flow.test.mjs          -> kycflow-<rnd>@example.com
-const PATTERNS = ["social-%@example.com", "kycflow-%@example.com"];
+const PATTERNS = ["social-%@example.com", "kycflow-%@example.com", "integrity-%@example.test", "security-%@example.test"];
 const TABLES = ["users", "admin_clients"];
 
 // Returns a map like { "users|social-%@example.com": 3, ... } so each

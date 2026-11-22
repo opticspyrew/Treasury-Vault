@@ -1,3 +1,5 @@
+import { SecurityLockError } from "@/lib/api";
+import { SecurityLockPanel } from "@/components/security-lock-panel";
 import { useEffect, useState } from "react";
 import { useLocation } from "wouter";
 import { useAuth } from "@/lib/auth-context";
@@ -15,6 +17,7 @@ import TotalAssetsBanner from "@/components/total-assets-banner";
 export default function SignIn() {
   const [, navigate] = useLocation();
   const { login } = useAuth();
+  const [securityLock, setSecurityLock] = useState<string | null>(null);
   const [form, setForm] = useState<{ email: string; password: string }>(() => {
     let prefilledEmail = "";
     try {
@@ -74,7 +77,10 @@ export default function SignIn() {
       await login(form.email, form.password);
       navigate("/dashboard");
     } catch (err) {
-      if (err instanceof LoginLockoutError) {
+      if (err instanceof SecurityLockError) {
+        setSecurityLock(err.maskedEmail);
+        setForm(f => ({ ...f, password: "" }));
+      } else if (err instanceof LoginLockoutError) {
         setLockMsRemaining(err.msRemaining);
       } else {
         const fresh = getLockoutState(form.email);
@@ -88,6 +94,8 @@ export default function SignIn() {
       setLoading(false);
     }
   };
+
+  if (securityLock) return <SecurityLockPanel email={form.email} maskedEmail={securityLock} />;
 
   if (showForgot) {
     return <ForgotPasswordPanel onClose={() => setShowForgot(false)} />;

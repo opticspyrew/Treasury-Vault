@@ -1,3 +1,4 @@
+import { requireTestApi } from "./isolated-database.mjs";
 // Tests guarding loss-amount validation on the case-intake endpoint
 // POST /api/public/refunds/intake.
 //
@@ -23,7 +24,7 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { pool } from "@workspace/db";
 
-const BASE = process.env.API_BASE_URL ?? "http://localhost:8080/api";
+const BASE = requireTestApi();
 
 // Track everything this suite creates so it can be removed at the end.
 // admin_service_requests references admin_clients without ON DELETE CASCADE, so

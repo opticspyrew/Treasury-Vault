@@ -9,6 +9,8 @@ import { logger } from "../lib/logger";
 import { ObjectStorageService } from "../lib/objectStorage";
 
 const router = Router();
+// Bound reads as well as writes; repeated invalid requests still cost budget.
+router.use(rateLimit({ windowMs: 60_000, limit: 120, standardHeaders: "draft-7", legacyHeaders: false }));
 
 // Per-IP throttle shared by the unauthenticated submission routes
 // (`/register`, `/request`, `/payment-confirmation`). 10 successful writes
@@ -19,7 +21,7 @@ const publicSubmissionLimiter = rateLimit({
   limit: 10,
   standardHeaders: "draft-7",
   legacyHeaders: false,
-  skipFailedRequests: true,
+  skipFailedRequests: false,
   keyGenerator: (req) => ipKeyGenerator(req.ip ?? ""),
   handler: (req, res) => {
     logger.warn({ ip: req.ip, path: req.path }, "Public submission rate limit exceeded");
@@ -49,7 +51,7 @@ async function refreshExchangeRates(): Promise<void> {
       signal: AbortSignal.timeout(8000),
     }).then(async (response) => {
       if (!response.ok) throw new Error(`Fiat HTTP ${response.status}`);
-      const data = await response.json();
+      const data = await response.json() as { result?: string; rates?: Record<string, number>; time_last_update_unix?: number };
       if (data.result !== "success") throw new Error("Invalid fiat response");
       return data;
     }),
@@ -58,7 +60,7 @@ async function refreshExchangeRates(): Promise<void> {
       { signal: AbortSignal.timeout(8000) },
     ).then(async (response) => {
       if (!response.ok) throw new Error(`BTC HTTP ${response.status}`);
-      return response.json();
+      return response.json() as Promise<{ bitcoin?: { usd?: number } }>;
     }),
   ]);
 
@@ -272,6 +274,10 @@ router.post("/register", publicSubmissionLimiter, async (req: Request, res: Resp
 
 router.get("/tx-approvals", async (req: Request, res: Response): Promise<void> => {
   try {
+    const authed = await getAuthedUser(req);
+    if (!authed) { res.status(401).json({ error: "Sign in required." }); return; }
+    const [client] = await db.select({ id: adminClients.id }).from(adminClients).where(eq(adminClients.email, authed.email.toLowerCase().trim()));
+    if (!client) { res.json({ approvals: [] }); return; }
     const raw = String(req.query.txnIds ?? "").trim();
     if (!raw) {
       res.json({ approvals: [] });
@@ -286,9 +292,7 @@ router.get("/tx-approvals", async (req: Request, res: Response): Promise<void> =
       .select({ txnId: adminServiceRequests.txnId, status: adminServiceRequests.status })
       .from(adminServiceRequests)
       .where(
-        ids.length === 1
-          ? eq(adminServiceRequests.txnId, ids[0])
-          : inArray(adminServiceRequests.txnId, ids)
+        and(eq(adminServiceRequests.clientId, client.id), inArray(adminServiceRequests.txnId, ids))
       );
     res.json({ approvals: rows.filter(r => r.txnId != null) });
   } catch (err) {
@@ -313,7 +317,7 @@ router.post("/request", publicSubmissionLimiter, async (req: Request, res: Respo
     // whose account has been KYC-approved. This is the authoritative check —
     // the dashboard UI also gates these actions, but client-side gating alone
     // is insufficient since the endpoint is callable directly.
-    const normalizedType = (type ?? "").toLowerCase().trim();
+    const normalizedType = (type ?? "withdrawal").toLowerCase().trim();
     const isMoneyMovement = normalizedType === "send" || normalizedType === "withdrawal" || normalizedType === "withdraw";
     if (isMoneyMovement) {
       const authed = await getAuthedUser(req);
@@ -518,7 +522,7 @@ const kycSubmissionLimiter = rateLimit({
   limit: 5,
   standardHeaders: "draft-7",
   legacyHeaders: false,
-  skipFailedRequests: true,
+  skipFailedRequests: false,
   keyGenerator: (req) => ipKeyGenerator(req.ip ?? ""),
   handler: (_req, res) => {
     res.status(429).json({ error: "Too many KYC submissions. Please try again in a minute." });

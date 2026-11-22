@@ -163,17 +163,10 @@ let attachProviderToExistingUser: any;
 before(async () => {
   resetState();
 
-  // Pass through the real exports so unrelated callers (e.g. auth.ts) still
-  // work, but override the table symbols and the db client used by the unit
-  // under test.
-  const realDb: any = await import("@workspace/db");
-  const realDrizzle: any = await import("drizzle-orm");
-
   const fakeDb = makeDbWithPredicates();
 
   mock.module("@workspace/db", {
     namedExports: {
-      ...realDb,
       db: fakeDb,
       users: usersTable,
       providerIdentities: providerIdentitiesTable,
@@ -182,13 +175,13 @@ before(async () => {
 
   mock.module("drizzle-orm", {
     namedExports: {
-      ...realDrizzle,
       eq,
       and,
     },
   });
 
-  const mod = await import("../src/lib/social-oauth.js");
+  mock.module("../src/lib/auth.ts", { namedExports: { normalizeEmail: (email: string) => email.trim().toLowerCase() } });
+  const mod = await import("../src/lib/social-oauth.ts");
   resolveUserForProviderProfile = mod.resolveUserForProviderProfile;
   attachProviderToExistingUser = mod.attachProviderToExistingUser;
 });
@@ -294,6 +287,7 @@ test("resolveUserForProviderProfile: new user fallback creates user + identity",
   assert.equal(state.users.length, 1);
   assert.equal(user.email, "newbie@example.com");
   assert.equal(user.name, "Newbie McNew");
+  assert.equal(user.balanceBtc, 0, "social signup must not create wallet funds");
   assert.equal(state.providerIdentities.length, 1);
   assert.equal(state.providerIdentities[0].userId, user.id);
 });

@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from "react";
-import { authApi, publicApi, type AuthUser } from "./api";
+import { authApi, publicApi, SecurityLockError, type AuthUser } from "./api";
 import { validatePassword } from "./password-policy";
 import {
   LoginLockoutError,
@@ -27,6 +27,7 @@ interface AuthContextType {
   /** True when this user is allowed to enter the Recovery Portal. */
   portalAccess: boolean;
   token: string | null;
+  verifySecurityOtp: (email: string, code: string) => Promise<void>;
   login: (email: string, password: string) => Promise<void>;
   signup: (name: string, email: string, password: string, initialBalanceUsd?: number, scammedVia?: string) => Promise<void>;
   changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
@@ -199,6 +200,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       recordSuccess(email);
       updateSession({ token: result.token, user: toUser(result.user) });
     } catch (err) {
+      if (err instanceof SecurityLockError) throw err;
       recordFailure(email);
       const fresh = getLockoutState(email);
       if (fresh.locked) {
@@ -209,6 +211,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const verifySecurityOtp = async (email: string, code: string) => {
+    const result = await authApi.verifySecurityOtp(email, code);
+    recordSuccess(email);
+    updateSession({ token: result.token, user: toUser(result.user) });
+  };
+
   const signup = async (
     name: string,
     email: string,
@@ -216,7 +224,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     initialBalanceUsd?: number,
     scammedVia?: string,
   ) => {
-    const result = await authApi.signup({ name, email, password, initialBalanceUsd, scammedVia });
+    const result = await authApi.signup({ name, email, password, reportedLossUsd: initialBalanceUsd, scammedVia });
     updateSession({ token: result.token, user: toUser(result.user) });
 
     try {
@@ -315,6 +323,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         portalAccess: session?.user?.portalAccess === true,
         token: session?.token ?? null,
         login,
+        verifySecurityOtp,
         signup,
         changePassword,
         setPassword,

@@ -143,6 +143,7 @@ export async function resolveUserForProviderProfile(
     .values({
       email: normalizedEmail,
       name: displayName,
+      balanceBtc: 0,
     })
     .returning();
   await db.insert(providerIdentities).values({

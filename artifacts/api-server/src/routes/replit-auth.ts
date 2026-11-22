@@ -183,6 +183,7 @@ router.get("/callback", async (req: Request, res: Response) => {
         .values({
           email,
           name: displayName,
+          balanceBtc: 0,
           replitSub: claims.sub,
         })
         .returning();

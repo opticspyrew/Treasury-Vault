@@ -1,3 +1,4 @@
+import ScamDetailsEditor from "@/components/scam-details-editor";
 import { useCallback, useEffect, useState } from "react";
 import { useLocation } from "wouter";
 import DashboardLayout from "@/components/dashboard-layout";
@@ -110,6 +111,7 @@ export default function NotificationSettings() {
 
   return (
     <DashboardLayout activeTab="notification-settings">
+      <ScamDetailsEditor />
       <div className="max-w-xl mx-auto">
         <div className="mb-6">
           <h1 className="text-2xl font-bold text-foreground mb-1">Notification preferences</h1>

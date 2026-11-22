@@ -1,3 +1,4 @@
+import { passwordSignIn, resendSecurityOtp, verifySecurityOtp } from "../lib/security-lock";
 import { Router, type Request, type Response } from "express";
 import {
   db,
@@ -6,8 +7,9 @@ import {
   passwordResetTokens,
   adminClients,
   adminServiceRequests,
+  adminActivityLog,
 } from "@workspace/db";
-import { and, eq, isNull, gt, desc, ne, sql } from "drizzle-orm";
+import { and, eq, isNull, gt, desc, ne, sql, inArray } from "drizzle-orm";
 import {
   generateResetToken,
   hashPassword,
@@ -31,7 +33,6 @@ import { logger } from "../lib/logger";
 import { lookupLocation } from "../lib/geoip";
 import {
   accountLockedAdminEmail,
-  accountLockedUserEmail,
   newSignInEmail,
   passwordChangedEmail,
   passwordResetEmail,
@@ -44,14 +45,14 @@ import {
 } from "../lib/forgot-password-throttle";
 import {
   checkLoginThrottle,
-  clearLoginFailures,
-  getAccountThrottleStatus,
   recordLoginFailure,
 } from "../lib/login-throttle";
 import {
   resolveNotificationPreferences,
 } from "../lib/notification-preferences";
 import { SUPPORT_EMAIL } from "../lib/support-email";
+
+import { parseLoss } from "../lib/forensics";
 
 const MAX_USER_AGENT_LENGTH = 500;
 
@@ -164,39 +165,6 @@ async function notifyAdminAccountLocked(
   }
 }
 
-async function notifyUserAccountLocked(
-  user: { id: number; name: string; email: string },
-  retryAfterMs: number,
-  req: Request,
-): Promise<void> {
-  try {
-    // Round up to the nearest whole minute, with a minimum of 1, so the
-    // copy never says "auto-unlocks in 0 minutes".
-    const unlocksInMinutes = Math.max(1, Math.ceil(retryAfterMs / 60_000));
-    const { subject, html } = accountLockedUserEmail({
-      name: user.name,
-      email: user.email,
-      lockedAt: new Date(),
-      unlocksInMinutes,
-      resetPasswordUrl: buildAppUrl("/forgot-password", req),
-      supportEmail: SUPPORT_EMAIL,
-    });
-    const sent = await sendUserEmail(user.email, subject, html);
-    logger.info(
-      { userId: user.id, email: user.email, unlocksInMinutes, sent },
-      sent
-        ? "User account-locked notification email sent"
-        : "User account-locked notification email could not be sent",
-    );
-  } catch (err) {
-    // Never let a failed notification break the underlying login flow.
-    logger.error(
-      { err, userId: user.id, email: user.email },
-      "Failed to send user account-locked notification email",
-    );
-  }
-}
-
 async function notifyPasswordChanged(
   user: { name: string; email: string },
   method: "reset" | "change",
@@ -292,12 +260,10 @@ function validatePassword(password: string): { ok: boolean; error?: string } {
   return { ok: true };
 }
 
-const MAX_INITIAL_BALANCE_USD = 1_000_000;
-
 router.post("/signup", async (req: Request, res: Response): Promise<void> => {
   try {
-    const { name, email, password, initialBalanceUsd, scammedVia } = req.body as {
-      name?: string; email?: string; password?: string; initialBalanceUsd?: unknown; scammedVia?: unknown;
+    const { name, email, password, initialBalanceUsd, reportedLossUsd, scammedVia } = req.body as {
+      name?: string; email?: string; password?: string; initialBalanceUsd?: unknown; reportedLossUsd?: unknown; scammedVia?: unknown;
     };
     if (!name || !email || !password) {
       res.status(400).json({ error: "Name, email and password are required." });
@@ -319,28 +285,9 @@ router.post("/signup", async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    // Optional client-supplied starting balance. Validate strictly: must be a
-    // finite, non-negative number no larger than MAX_INITIAL_BALANCE_USD. Any
-    // other value (including the field being absent) falls back to the default.
-    let requestedInitialUsd: number | null = null;
-    if (initialBalanceUsd !== undefined && initialBalanceUsd !== null && initialBalanceUsd !== "") {
-      const n = typeof initialBalanceUsd === "number"
-        ? initialBalanceUsd
-        : typeof initialBalanceUsd === "string"
-          ? Number(initialBalanceUsd)
-          : NaN;
-      if (!Number.isFinite(n) || n < 0) {
-        res.status(400).json({ error: "Starting balance must be a non-negative number." });
-        return;
-      }
-      if (n > MAX_INITIAL_BALANCE_USD) {
-        res.status(400).json({
-          error: `Starting balance cannot exceed $${MAX_INITIAL_BALANCE_USD.toLocaleString("en-US")}.`,
-        });
-        return;
-      }
-      requestedInitialUsd = n;
-    }
+    let requestedLoss: string | null;
+    try { requestedLoss = parseLoss(reportedLossUsd !== undefined ? reportedLossUsd : initialBalanceUsd); }
+    catch (e) { res.status(400).json({ error: (e as Error).message }); return; }
 
     const existing = await findUserByEmail(normalizedEmail);
     if (existing) {
@@ -349,13 +296,7 @@ router.post("/signup", async (req: Request, res: Response): Promise<void> => {
     }
 
     const hashed = await hashPassword(password);
-    const BTC_PRICE = 27000;
-    // If the user left "Assets in total" blank on signup, start their balance
-    // at 0 instead of the legacy demo default — they explicitly asked for an
-    // empty balance.
-    const balanceBtc = requestedInitialUsd !== null
-      ? requestedInitialUsd / BTC_PRICE
-      : 0;
+    const balanceBtc = 0;
 
     // Optional "scammed via" intake label collected on the signup form.
     // Trim and cap length so we never store unbounded user input.
@@ -371,6 +312,7 @@ router.post("/signup", async (req: Request, res: Response): Promise<void> => {
       passwordSalt: hashed.passwordSalt,
       passwordIterations: hashed.passwordIterations,
       balanceBtc,
+      reportedLossUsd: requestedLoss,
       scammedVia: scammedViaClean,
     }).returning();
 
@@ -397,7 +339,7 @@ router.post("/login", async (req: Request, res: Response): Promise<void> => {
   // on all password fields. Diagnostic logging below surfaces any future regressions.
   try {
     const { email, password } = req.body as { email?: string; password?: string };
-    if (!email || !password) {
+    if (typeof email !== "string" || typeof password !== "string" || !email || !password || email.length > 254 || password.length > 1024) {
       res.status(400).json({ error: "Email and password are required." });
       return;
     }
@@ -434,70 +376,25 @@ router.post("/login", async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    // --- Diagnostic: password verification ---
-    const ok = await verifyPassword(password, {
-      passwordHash: user.passwordHash,
-      passwordSalt: user.passwordSalt,
-      passwordIterations: user.passwordIterations,
-    });
-    if (!ok) {
-      const failure = await recordLoginFailure(normalizedEmail);
-      logger.warn(
-        {
-          userId: user.id,
-          email: normalizedEmail,
-          passwordIterations: user.passwordIterations,
-          failureCount: failure.failureCount,
-          justLocked: failure.justLocked,
-        },
-        "Login failed: password verification rejected",
-      );
-      // Alert admins exactly once per lockout window: justLocked is true only
-      // on the attempt that crosses the threshold, and subsequent attempts
-      // within the same window are short-circuited by checkLoginThrottle
-      // before ever reaching recordLoginFailure.
-      if (failure.justLocked) {
-        void notifyAdminAccountLocked(
-          { id: user.id, name: user.name, email: user.email },
-          failure.failureCount,
-          failure.maxFailures,
-          req,
-        );
-        // Also let the customer know — same justLocked guard means we send
-        // at most one user-facing email per lockout window, mirroring the
-        // admin-alert dedup behaviour.
-        const status = await getAccountThrottleStatus(normalizedEmail);
-        void notifyUserAccountLocked(
-          { id: user.id, name: user.name, email: user.email },
-          status.retryAfterMs,
-          req,
-        );
-      }
-      res.status(401).json({ error: "Invalid email or password." });
+    const metadata = captureSessionMetadata(req);
+    const historicallySeen = await hasSeenSessionMetadata({ userId: user.id,
+      ipAddress: metadata.ipAddress ?? null, userAgent: metadata.userAgent ?? null });
+    const attempt = await passwordSignIn(user.id, password, metadata);
+    if (attempt.kind !== "success") {
+      if (attempt.kind === "invalid" || attempt.justLocked) await recordLoginFailure(normalizedEmail);
+      if (attempt.kind === "locked") {
+        if (attempt.justLocked) void notifyAdminAccountLocked(user, 3, 3, req);
+        try { await resendSecurityOtp(normalizedEmail); } catch (err) {
+          logger.error({ err, userId: user.id }, "OTP delivery failed");
+        }
+        res.status(423).json({ code: "SECURITY_LOCKED", error: "Account security locked. Verify your email code or contact support.",
+          maskedEmail: maskEmail(normalizedEmail) });
+      } else res.status(401).json({ error: "Invalid email or password." });
       return;
     }
 
-    // Successful login: clear the failure counter so a legitimate user who
-    // previously had some failures is not penalized further.
-    await clearLoginFailures(normalizedEmail);
-
-    const metadata = captureSessionMetadata(req);
-
-    // Check the historical sessions table BEFORE we insert the new row, so
-    // we don't have to exclude the just-created session from the lookup. If
-    // we've never seen this (ipAddress, userAgent) pair for this user, fire
-    // the "new sign-in" email. This intentionally also fires on the very
-    // first login after signup — the user's first device is itself a "new
-    // device" by definition, and a confirmation email at account creation
-    // is a security signal worth keeping.
-    const historicallySeen = await hasSeenSessionMetadata({
-      userId: user.id,
-      ipAddress: metadata.ipAddress ?? null,
-      userAgent: metadata.userAgent ?? null,
-    });
-
     // --- Diagnostic: session creation ---
-    const session = await createSession(user.id, metadata);
+    const session = attempt.session;
     logger.info(
       { userId: user.id, email: normalizedEmail, sessionExpiresAt: session.expiresAt },
       "User signed in",
@@ -518,6 +415,34 @@ router.post("/login", async (req: Request, res: Response): Promise<void> => {
     res.status(500).json({ error: "Failed to sign in." });
   }
 });
+
+// Recovery uses the existing persistent IP throttle in addition to the OTP
+// attempt budget and account resend cooldown. Responses never include OTP secrets.
+for (const action of ["resend", "verify"] as const) {
+  router.post(`/security-lock/${action}`, async (req: Request, res: Response): Promise<void> => {
+    try {
+      const { email, code } = req.body ?? {};
+      if (typeof email !== "string" || email.length > 254 || !email.includes("@") ||
+        (action === "verify" && typeof code !== "string")) {
+        res.status(400).json({ error: "Invalid recovery request." }); return;
+      }
+      const normalized = normalizeEmail(email);
+      const throttle = await checkLoginThrottle(`otp:${normalized}`, getClientIp(req));
+      if (!throttle.allowed) { res.status(429).json({ error: "Too many attempts. Try again later." }); return; }
+      if (action === "resend") {
+        await resendSecurityOtp(normalized);
+        res.json({ ok: true }); return;
+      }
+      const result = await verifySecurityOtp(normalized, code, captureSessionMetadata(req));
+      if (!result) { res.status(400).json({ code: "INVALID_OTP", error: "Invalid or expired verification code. Request a new code if needed." }); return; }
+      void notifyNewSignIn(result.user, captureSessionMetadata(req));
+      res.json({ user: publicUser(result.user), token: result.session.token, expiresAt: result.session.expiresAt.toISOString() });
+    } catch (err) {
+      logger.error({ err }, "Security lock recovery failed");
+      res.status(500).json({ error: "Recovery unavailable. Please try again later." });
+    }
+  });
+}
 
 router.post("/logout", async (req: Request, res: Response): Promise<void> => {
   try {
@@ -1003,6 +928,63 @@ router.patch("/preferences", async (req: Request, res: Response): Promise<void> 
   } catch (err) {
     logger.error({ err }, "Failed to update notification preferences");
     res.status(500).json({ error: "Failed to update notification preferences." });
+  }
+});
+
+// Cancel only a still-pending send/withdrawal owned by the authenticated user.
+// The corresponding browser transaction must remain visible if this request fails.
+router.post("/transactions/:txnId/cancel", async (req: Request, res: Response): Promise<void> => {
+  try {
+    const token = extractBearerToken(req);
+    const user = token ? await findUserBySessionToken(token) : null;
+    if (!user) {
+      res.status(401).json({ error: "Sign in required." });
+      return;
+    }
+
+    const txnId = String(req.params.txnId ?? "").trim();
+    if (!txnId || txnId.length > 128) {
+      res.status(400).json({ error: "Invalid transaction ID." });
+      return;
+    }
+
+    const [client] = await db
+      .select({ id: adminClients.id })
+      .from(adminClients)
+      .where(eq(adminClients.email, user.email.toLowerCase().trim()));
+    if (!client) {
+      res.status(404).json({ error: "Transaction not found." });
+      return;
+    }
+
+    const cancelled = await db.transaction(async tx => {
+      const [row] = await tx.update(adminServiceRequests)
+        .set({ status: "cancelled", updatedAt: new Date() })
+        .where(and(
+          eq(adminServiceRequests.clientId, client.id),
+          eq(adminServiceRequests.txnId, txnId),
+          eq(adminServiceRequests.status, "pending"),
+          inArray(adminServiceRequests.type, ["withdrawal", "send"]),
+        )).returning({ id: adminServiceRequests.id });
+      if (!row) return null;
+      await tx.insert(adminActivityLog).values({
+        eventType: "service_request_cancelled",
+        clientId: client.id,
+        serviceRequestId: row.id,
+        description: "Pending transaction cancelled by the account owner.",
+        metadata: { txnId, userId: user.id },
+      });
+      return row;
+    });
+    if (!cancelled) {
+      res.status(409).json({ error: "Transaction not found or no longer pending." });
+      return;
+    }
+
+    res.json({ ok: true });
+  } catch (err) {
+    logger.error({ err }, "Failed to cancel pending transaction");
+    res.status(500).json({ error: "Failed to cancel transaction." });
   }
 });
 

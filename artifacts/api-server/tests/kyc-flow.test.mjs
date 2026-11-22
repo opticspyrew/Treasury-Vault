@@ -1,3 +1,4 @@
+import { requireTestApi } from "./isolated-database.mjs";
 // End-to-end tests for the KYC verification gate.
 //
 // These tests run against a live API server (default http://localhost:8080/api).
@@ -18,7 +19,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { pool } from "@workspace/db";
 
-const BASE = process.env.API_BASE_URL ?? "http://localhost:8080/api";
+const BASE = requireTestApi();
 
 // Track everything this suite creates so it can be deleted at the end. Users
 // cascade to their kyc_submissions and sessions, but the admin_clients (and

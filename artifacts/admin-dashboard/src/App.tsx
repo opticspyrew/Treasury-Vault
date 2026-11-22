@@ -528,13 +528,14 @@ function formatLockoutRemaining(ms: number): string {
 }
 
 function UsersPage() {
+  const [lockFilter, setLockFilter] = useState("all");
   const [users, setUsers] = useState<User[]>([]);
   const [lockedCount, setLockedCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [expanded, setExpanded] = useState<number | null>(null);
   const [editing, setEditing] = useState<User | null>(null);
-  const [editForm, setEditForm] = useState({ amountUsd: "" });
+  const [editForm, setEditForm] = useState({ amountUsd: "", recoveryEventId: "" });
   const [saving, setSaving] = useState(false);
   const [editMsg, setEditMsg] = useState("");
   const [unlockingId, setUnlockingId] = useState<number | null>(null);
@@ -573,7 +574,7 @@ function UsersPage() {
 
   const openEdit = (u: User) => {
     const usd = (u.balanceBtc ?? 0) * ADMIN_BTC_PRICE_USD;
-    setEditForm({ amountUsd: usd.toFixed(2) });
+    setEditForm({ amountUsd: usd.toFixed(2), recoveryEventId: "" });
     setEditMsg("");
     setEditing(u);
   };
@@ -588,7 +589,7 @@ function UsersPage() {
     }
     setSaving(true); setEditMsg("");
     try {
-      await api.setUserBalance(editing.id, { amountUsd: usd });
+      await api.setUserBalance(editing.id, { amountUsd: usd, ...(editForm.recoveryEventId ? { recoveryEventId: Number(editForm.recoveryEventId) } : {}) });
       setEditing(null);
       load();
     } catch (err) {
@@ -601,6 +602,9 @@ function UsersPage() {
       <div>
         <div className="flex items-center gap-3 flex-wrap">
           <h2 className="text-xl font-bold text-foreground">Registered Users</h2>
+          <select aria-label="Account lock status" value={lockFilter} onChange={e => setLockFilter(e.target.value)} className="bg-card border border-border rounded p-2">
+            <option value="all">All accounts</option><option value="locked">Locked accounts</option><option value="unlocked">Unlocked accounts</option>
+          </select>
           {lockedCount > 0 && (
             <span
               title={`${lockedCount} account${lockedCount === 1 ? " is" : "s are"} currently locked from too many failed sign-in attempts. They appear at the top of the list.`}
@@ -632,7 +636,7 @@ function UsersPage() {
           <p className="px-5 py-8 text-center text-muted-foreground text-sm">No registered users yet.</p>
         ) : (
           <div className="divide-y divide-border">
-            {users.map(u => {
+            {users.filter(u => lockFilter === "all" || !!u.loginThrottle?.locked === (lockFilter === "locked")).map(u => {
               const balanceUsd = (u.balanceBtc ?? 0) * ADMIN_BTC_PRICE_USD;
               const throttle = u.loginThrottle;
               const isLocked = !!throttle?.locked;
@@ -646,11 +650,11 @@ function UsersPage() {
                         <p className="text-sm font-semibold text-foreground truncate">{u.name}</p>
                         {isLocked && (
                           <span
-                            title={`Account is locked after ${throttle?.failureCount ?? 0} failed sign-in attempts. Auto-unlocks in ${formatLockoutRemaining(throttle?.retryAfterMs ?? 0)}.`}
+                            title={`Account is locked after ${throttle?.failureCount ?? 0} failed sign-in attempts. ${throttle?.retryAfterMs ? `Try again in ${formatLockoutRemaining(throttle.retryAfterMs)}.` : "Email verification or admin unlock required."}`}
                             className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold rounded-full bg-rose-100 text-rose-800 border border-rose-200"
                           >
                             <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" /></svg>
-                            Locked — {formatLockoutRemaining(throttle?.retryAfterMs ?? 0)}
+                            Locked — {throttle?.retryAfterMs ? formatLockoutRemaining(throttle.retryAfterMs) : "verification required"}
                           </span>
                         )}
                         {!isLocked && hasFailures && (
@@ -748,10 +752,19 @@ function UsersPage() {
               min="0"
               step="0.01"
               value={editForm.amountUsd}
-              onChange={e => setEditForm({ amountUsd: e.target.value })}
+              onChange={e => setEditForm(f => ({ ...f, amountUsd: e.target.value }))}
               placeholder="0.00"
               required
             />
+            <Input
+              label="Verified settlement record ID (required for an increase)"
+              type="number"
+              min="1"
+              step="1"
+              value={editForm.recoveryEventId}
+              onChange={e => setEditForm(f => ({ ...f, recoveryEventId: e.target.value }))}
+            />
+            <p className="text-xs text-muted-foreground">An increase must match an unused, verified settlement for this account. Enter its recovery record ID.</p>
             {editMsg && <p className={cn("text-xs", editMsg.startsWith("Error") ? "text-red-600" : "text-emerald-600")}>{editMsg}</p>}
             <div className="flex gap-3 justify-end pt-1">
               <button type="button" onClick={() => setEditing(null)} className="px-4 py-2 text-sm font-medium text-foreground bg-muted border border-border rounded-lg hover:bg-secondary transition-colors">Cancel</button>

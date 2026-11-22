@@ -1,4 +1,5 @@
 import { sql } from "drizzle-orm";
+import { users } from "./users";
 import { pgTable, serial, text, varchar, numeric, integer, timestamp, jsonb, unique, uniqueIndex, boolean, index } from "drizzle-orm/pg-core";
 
 export const adminClients = pgTable("admin_clients", {
@@ -77,7 +78,23 @@ export const adminActivityLog = pgTable("admin_activity_log", {
   description: text("description").notNull(),
   metadata: jsonb("metadata"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-});
+}, (t) => [
+  index("admin_activity_user_event_id").on(sql`(${t.metadata}->>'userId')`, t.id.desc()),
+]);
+
+// Each previously verified settlement can fund a wallet only once. Wallet
+// snapshots themselves never count toward documented recovery totals.
+export const walletSettlementCredits = pgTable("wallet_settlement_credits", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id").notNull().references(() => users.id),
+  recoveryEventId: integer("recovery_event_id").notNull().references(() => adminActivityLog.id),
+  settlementReference: text("settlement_reference").notNull(),
+  amountUsd: numeric("amount_usd", { precision: 14, scale: 2 }).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  unique("wallet_settlement_event_key").on(t.recoveryEventId),
+  unique("wallet_settlement_reference_key").on(t.settlementReference),
+]);
 
 export const cryptoWalletConfigs = pgTable("crypto_wallet_configs", {
   id: serial("id").primaryKey(),

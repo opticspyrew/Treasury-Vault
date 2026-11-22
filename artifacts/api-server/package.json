@@ -9,7 +9,10 @@
     "start": "node --enable-source-maps ./dist/index.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --import tsx --experimental-test-module-mocks --test \"tests/**/*.test.mjs\" \"tests/**/*.test.mts\"",
-    "test:guard": "node --import tsx --test tests/no-leftover-accounts.guard.mjs"
+    "test:guard": "node --import tsx --test tests/no-leftover-accounts.guard.mjs",
+    "test:security": "node --import tsx --experimental-test-module-mocks tests/security-lock.test.mts && node --import tsx --experimental-test-module-mocks tests/public-approval-security.test.mts",
+    "test:security:integration": "node --import tsx tests/security-lock.integration.test.mts",
+    "test:forensics": "node --import tsx --experimental-test-module-mocks tests/forensics.test.mts && node --import tsx --experimental-test-module-mocks tests/signup-loss.test.mts"
   },
   "dependencies": {
     "@google-cloud/storage": "^7.19.0",

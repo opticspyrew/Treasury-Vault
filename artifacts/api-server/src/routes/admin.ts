@@ -1,3 +1,7 @@
+import { BalanceError, parseBalance, setWalletBalance } from "../lib/wallet-balance";
+import { checkLoginThrottle, recordLoginFailure } from "../lib/login-throttle";
+import { getClientIp } from "../lib/forgot-password-throttle";
+import { adminUnlock } from "../lib/security-lock";
 import { isConfiguredWalletAddress } from "../lib/wallet-validation.js";
 import { Router, type Request, type Response, type NextFunction } from "express";
 import { timingSafeEqual } from "node:crypto";
@@ -113,11 +117,16 @@ router.post("/login", async (req: Request, res: Response): Promise<void> => {
     res.status(400).json({ error: "Username and password are required" });
     return;
   }
+  const loginKey = `admin:${username.slice(0, 254).trim().toLowerCase()}`;
+  const throttle = await checkLoginThrottle(loginKey, getClientIp(req));
+  if (!throttle.allowed) { res.status(429).json({ error: "Too many login attempts. Try again later." }); return; }
   if (!safeCredentialsMatch(username, password, creds.user, creds.pass)) {
+    await recordLoginFailure(loginKey);
     res.status(401).json({ error: "Invalid credentials" });
     return;
   }
   try {
+    await clearLoginFailures(loginKey);
     const ua = req.headers["user-agent"];
     const { token, expiresAt } = await createAdminSession({
       ipAddress: req.ip ?? null,
@@ -399,6 +408,8 @@ router.get("/users", requireAdmin, async (req: Request, res: Response): Promise<
     const allUsers = await db
       .select({
         id: users.id,
+        securityLockedAt: users.securityLockedAt,
+        failedPasswords: users.failedPasswords,
         name: users.name,
         email: users.email,
         balanceBtc: users.balanceBtc,
@@ -420,10 +431,10 @@ router.get("/users", requireAdmin, async (req: Request, res: Response): Promise<
         return {
           ...u,
           loginThrottle: {
-            failureCount: status.failureCount,
-            locked: status.locked,
-            retryAfterMs: status.retryAfterMs,
-            maxFailures: status.maxFailures,
+            failureCount: u.securityLockedAt ? u.failedPasswords : status.failureCount,
+            locked: !!u.securityLockedAt || status.locked,
+            retryAfterMs: u.securityLockedAt ? 0 : status.retryAfterMs,
+            maxFailures: u.securityLockedAt ? 3 : status.maxFailures,
           },
         };
       }),
@@ -444,80 +455,27 @@ router.get("/users", requireAdmin, async (req: Request, res: Response): Promise<
       0,
     );
 
-    res.json({ users: sorted, lockedCount });
+    const filter = req.query.locked;
+    if (filter !== undefined && filter !== "true" && filter !== "false") {
+      res.status(400).json({ error: "locked must be true or false" }); return;
+    }
+    res.json({ users: filter === undefined ? sorted : sorted.filter(u => u.loginThrottle.locked === (filter === "true")), lockedCount });
   } catch (err) {
     logger.error({ err }, "Failed to load users");
     res.status(500).json({ error: "Failed to load users" });
   }
 });
 
-// Display price used by the dashboard. Mirrors BTC_PRICE_USD in
-// crypto-dashboard/src/hooks/use-balance.ts and the seed price in
-// auth.ts signup so admin USD edits round-trip back to the same USD figure.
-const ADMIN_BTC_PRICE_USD = 27000;
-const ADMIN_MAX_BALANCE_USD = 1_000_000_000; // 1B USD safety cap
-
 router.patch("/users/:id/balance", requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
-    const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-    const id = Number.parseInt(String(rawId ?? ""), 10);
-    if (!Number.isInteger(id) || id <= 0) {
-      res.status(400).json({ error: "Invalid user id" });
-      return;
-    }
-
-    const body = (req.body ?? {}) as { amountUsd?: unknown; balanceBtc?: unknown };
-    let nextBalanceBtc: number | null = null;
-
-    if (body.balanceBtc !== undefined) {
-      const btc = typeof body.balanceBtc === "number" ? body.balanceBtc : Number(body.balanceBtc);
-      if (!Number.isFinite(btc) || btc < 0) {
-        res.status(400).json({ error: "balanceBtc must be a finite, non-negative number" });
-        return;
-      }
-      nextBalanceBtc = btc;
-    } else if (body.amountUsd !== undefined) {
-      const usd = typeof body.amountUsd === "number" ? body.amountUsd : Number(body.amountUsd);
-      if (!Number.isFinite(usd) || usd < 0) {
-        res.status(400).json({ error: "amountUsd must be a finite, non-negative number" });
-        return;
-      }
-      if (usd > ADMIN_MAX_BALANCE_USD) {
-        res.status(400).json({ error: `amountUsd exceeds the $${ADMIN_MAX_BALANCE_USD.toLocaleString("en-US")} cap` });
-        return;
-      }
-      nextBalanceBtc = usd / ADMIN_BTC_PRICE_USD;
-    } else {
-      res.status(400).json({ error: "Provide either amountUsd or balanceBtc" });
-      return;
-    }
-
-    const [updated] = await db
-      .update(users)
-      .set({ balanceBtc: nextBalanceBtc, updatedAt: new Date() })
-      .where(eq(users.id, id))
-      .returning({
-        id: users.id,
-        name: users.name,
-        email: users.email,
-        balanceBtc: users.balanceBtc,
-        createdAt: users.createdAt,
-        updatedAt: users.updatedAt,
-      });
-
-    if (!updated) {
-      res.status(404).json({ error: "User not found" });
-      return;
-    }
-
-    await db.insert(adminActivityLog).values({
-      eventType: "user_balance_updated",
-      description: `Admin set balance for ${updated.name} (${updated.email}) to ${updated.balanceBtc.toFixed(8)} BTC (~$${(updated.balanceBtc * ADMIN_BTC_PRICE_USD).toFixed(2)})`,
-      metadata: { userId: id, balanceBtc: updated.balanceBtc, btcPriceUsd: ADMIN_BTC_PRICE_USD },
-    });
-
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) throw new BalanceError(400, "Invalid user id");
+    const body = req.body ?? {};
+    const next = parseBalance(body);
+    const updated = await setWalletBalance(id, next, body.recoveryEventId, process.env.ADMIN_USERNAME ?? "admin");
     res.json({ user: updated });
   } catch (err) {
+    if (err instanceof BalanceError) { res.status(err.status).json({ error: err.message }); return; }
     logger.error({ err }, "Failed to update user balance");
     res.status(500).json({ error: "Failed to update user balance" });
   }
@@ -546,17 +504,7 @@ router.post("/users/:id/unlock-login", requireAdmin, async (req: Request, res: R
       return;
     }
 
-    // The server-side throttle keys failures by the normalized email used
-    // at sign-in time (lowercased). Match that here so the clear actually
-    // hits the same bucket.
-    const key = user.email.trim().toLowerCase();
-    await clearLoginFailures(key);
-
-    await db.insert(adminActivityLog).values({
-      eventType: "user_login_unlocked",
-      description: `Admin cleared sign-in lockout for ${user.name} (${user.email})`,
-      metadata: { userId: user.id, email: user.email },
-    });
+    await adminUnlock(id, process.env.ADMIN_USERNAME ?? "admin");
 
     res.json({ success: true });
   } catch (err) {
@@ -567,6 +515,10 @@ router.post("/users/:id/unlock-login", requireAdmin, async (req: Request, res: R
 
 router.get("/activity", requireAdmin, async (req: Request, res: Response): Promise<void> => {
   try {
+    const userId = req.query.userId;
+    if (userId !== undefined && (typeof userId !== "string" || !/^[1-9]\d*$/.test(userId))) {
+      res.status(400).json({ error: "Invalid user id" }); return;
+    }
     const activity = await db
       .select({
         id: adminActivityLog.id,
@@ -579,6 +531,7 @@ router.get("/activity", requireAdmin, async (req: Request, res: Response): Promi
       })
       .from(adminActivityLog)
       .leftJoin(adminClients, eq(adminActivityLog.clientId, adminClients.id))
+      .where(userId === undefined ? undefined : sql`${adminActivityLog.metadata}->>'userId' = ${userId}`)
       .orderBy(desc(adminActivityLog.createdAt))
       .limit(100);
     res.json({ activity });

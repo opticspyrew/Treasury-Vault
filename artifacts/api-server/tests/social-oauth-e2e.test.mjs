@@ -1,3 +1,4 @@
+import "./isolated-database.mjs";
 // End-to-end tests for the full Google OAuth round-trip.
 //
 // Task #84 added unit tests (link-or-create) and HTTP tests (disconnect) but

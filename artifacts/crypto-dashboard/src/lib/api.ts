@@ -1,3 +1,7 @@
+export class SecurityLockError extends Error {
+  constructor(public maskedEmail: string) { super("Account security locked"); }
+}
+
 const API_BASE = `${(import.meta.env.VITE_API_ORIGIN || "").replace(/\/$/, "")}/api`;
 const PUBLIC_BASE = `${API_BASE}/public`;
 const AUTH_BASE = `${API_BASE}/auth`;
@@ -15,6 +19,7 @@ async function request<T>(
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: res.statusText }));
+    if (err.code === "SECURITY_LOCKED") throw new SecurityLockError(err.maskedEmail ?? "your email");
     throw new Error(err.error || "Request failed");
   }
   return res.json();
@@ -59,9 +64,9 @@ export const publicApi = {
     authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
   ),
 
-  checkTxApprovals: async (txnIds: string[]): Promise<{ approvals: { txnId: string; status: string }[] }> => {
+  checkTxApprovals: async (txnIds: string[], token: string): Promise<{ approvals: { txnId: string; status: string }[] }> => {
     if (txnIds.length === 0) return { approvals: [] };
-    const res = await fetch(`${PUBLIC_BASE}/tx-approvals?txnIds=${encodeURIComponent(txnIds.join(","))}`);
+    const res = await fetch(`${PUBLIC_BASE}/tx-approvals?txnIds=${encodeURIComponent(txnIds.join(","))}`, { headers: { Authorization: `Bearer ${token}` } });
     if (!res.ok) return { approvals: [] };
     return res.json();
   },
@@ -186,11 +191,13 @@ export const kycApi = {
 };
 
 export const authApi = {
+  verifySecurityOtp: (email: string, code: string) => post<AuthSessionResponse>(`${AUTH_BASE}/security-lock/verify`, { email, code }),
+  resendSecurityOtp: (email: string) => post<{ ok: boolean }>(`${AUTH_BASE}/security-lock/resend`, { email }),
   signup: (data: {
     name: string;
     email: string;
     password: string;
-    initialBalanceUsd?: number;
+    reportedLossUsd?: number;
     scammedVia?: string;
   }) => post<AuthSessionResponse>(`${AUTH_BASE}/signup`, data),
 
@@ -229,6 +236,13 @@ export const authApi = {
       pendingWithdrawalCount: data.pendingWithdrawalCount ?? 0,
     };
   },
+
+  cancelPendingTransaction: (token: string, txnId: string) =>
+    post<{ ok: boolean }>(
+      `${AUTH_BASE}/transactions/${encodeURIComponent(txnId)}/cancel`,
+      {},
+      { Authorization: `Bearer ${token}` },
+    ),
 
   revokeAllOtherSessions: (token: string) =>
     post<{ revoked: number }>(

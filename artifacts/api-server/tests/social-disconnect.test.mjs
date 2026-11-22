@@ -1,3 +1,4 @@
+import { requireTestApi } from "./isolated-database.mjs";
 // HTTP integration tests for the /api/auth/providers/* endpoints.
 //
 // Coverage:
@@ -17,7 +18,7 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { pool } from "@workspace/db";
 
-const BASE = process.env.API_BASE_URL ?? "http://localhost:8080/api";
+const BASE = requireTestApi();
 
 // Track every user this suite creates so we can delete them (and their
 // cascading rows: provider_identities, user_sessions, etc.) at the end. This

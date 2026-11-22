@@ -55,7 +55,7 @@ export const api = {
   getActivity: () => req<{ activity: Activity[] }>("GET", "/activity"),
 
   getUsers: () => req<{ users: User[]; lockedCount: number }>("GET", "/users"),
-  setUserBalance: (id: number, data: { amountUsd?: number; balanceBtc?: number }) =>
+  setUserBalance: (id: number, data: { amountUsd?: number; balanceBtc?: number; recoveryEventId?: number }) =>
     req<{ user: User }>("PATCH", `/users/${id}/balance`, data),
   unlockUserLogin: (id: number) =>
     req<{ success: boolean }>("POST", `/users/${id}/unlock-login`),

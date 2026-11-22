@@ -1,3 +1,5 @@
+import ScamDetailPicker from "@/components/scam-detail-picker";
+import { parseScammedVia, SCAM_CHOICES } from "@/lib/scam-methods";
 import { useMemo, useState } from "react";
 import { useLocation } from "wouter";
 import { useAuth } from "@/lib/auth-context";
@@ -12,15 +14,7 @@ export default function SignUp() {
   const [, navigate] = useLocation();
   const { signup } = useAuth();
   const [form, setForm] = useState({ name: "", email: "", password: "", confirm: "", assets: "" });
-  const [scammedVia, setScammedVia] = useState<"" | "Crypto" | "Giftcard" | "Bank Transfer/ACH" | "Payment Firm">("");
-  const [paymentFirm, setPaymentFirm] = useState("");
-  const [cryptoKind, setCryptoKind] = useState("");
-  const [giftcardKind, setGiftcardKind] = useState("");
-
-  const PAYMENT_FIRMS = ["CashApp", "Zelle", "GCash", "Venmo", "PayPal", "Apple Pay", "Google Pay", "Wise", "Revolut", "Other"];
-  const CRYPTOS = ["Bitcoin (BTC)", "Ethereum (ETH)", "Tether (USDT)", "USD Coin (USDC)", "Binance Coin (BNB)", "XRP", "Solana (SOL)", "Dogecoin (DOGE)", "Litecoin (LTC)", "Tron (TRX)", "Cardano (ADA)", "Polygon (MATIC)", "Other"];
-  const GIFTCARDS = ["Amazon", "Apple / iTunes", "Google Play", "Steam", "eBay", "Walmart", "Target", "Visa Gift Card", "Mastercard Gift Card", "Sephora", "Best Buy", "Nordstrom", "Razer Gold", "Nike", "Other"];
-  const SCAM_OPTIONS = ["Crypto", "Giftcard", "Bank Transfer/ACH", "Payment Firm"] as const;
+  const [scammedVia, setScammedVia] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [emailTakenAddress, setEmailTakenAddress] = useState("");
@@ -38,7 +32,7 @@ export default function SignUp() {
     return code;
   });
 
-  const MAX_INITIAL_BALANCE_USD = 1_000_000;
+  const MAX_REPORTED_LOSS_USD = 1_000_000;
 
   const strengthHint = useMemo(
     () => getPasswordStrengthHint(form.password),
@@ -64,13 +58,13 @@ export default function SignUp() {
     }
     let initialUsd: number | undefined;
     if (form.assets.trim() !== "") {
-      const parsed = parseFloat(form.assets.replace(/,/g, ""));
-      if (!Number.isFinite(parsed) || parsed < 0) {
-        setError("Starting balance must be a non-negative number.");
+      const parsed = Number(form.assets.replace(/,/g, ""));
+      if (!Number.isFinite(parsed) || parsed < 0 || !/^\d+(?:\.\d{1,2})?$/.test(form.assets.replace(/,/g, ""))) {
+        setError("Reported loss must be a non-negative number.");
         return;
       }
-      if (parsed > MAX_INITIAL_BALANCE_USD) {
-        setError(`Starting balance cannot exceed $${MAX_INITIAL_BALANCE_USD.toLocaleString("en-US")}.`);
+      if (parsed > MAX_REPORTED_LOSS_USD) {
+        setError(`Reported loss cannot exceed $${MAX_REPORTED_LOSS_USD.toLocaleString("en-US")}.`);
         return;
       }
       initialUsd = parsed;
@@ -79,23 +73,9 @@ export default function SignUp() {
       setError("Please tell us how you were scammed.");
       return;
     }
-    if (scammedVia === "Payment Firm" && !paymentFirm) {
-      setError("Please select which payment firm was used.");
-      return;
-    }
-    if (scammedVia === "Crypto" && !cryptoKind) {
-      setError("Please select which cryptocurrency was used.");
-      return;
-    }
-    if (scammedVia === "Giftcard" && !giftcardKind) {
-      setError("Please select which gift card was used.");
-      return;
-    }
-    const scammedViaLabel =
-      scammedVia === "Payment Firm" ? `Payment Firm: ${paymentFirm}`
-      : scammedVia === "Crypto" ? `Crypto: ${cryptoKind}`
-      : scammedVia === "Giftcard" ? `Giftcard: ${giftcardKind}`
-      : scammedVia;
+    const parsedMethod = parseScammedVia(scammedVia);
+    if ((SCAM_CHOICES[parsedMethod.category]?.length ?? 0) > 0 && !parsedMethod.detail) { setError("Please select a scam method."); return; }
+    const scammedViaLabel = scammedVia;
     setLoading(true);
     try {
       await signup(form.name, form.email, form.password, initialUsd, scammedViaLabel);
@@ -215,8 +195,8 @@ export default function SignUp() {
             </div>
 
             <div>
-              <label className="block text-sm font-medium text-foreground mb-1.5 uppercase tracking-wider">
-                Assets in Total ($)
+              <label htmlFor="signup-reported-loss" className="block text-sm font-medium text-foreground mb-1.5 uppercase tracking-wider">
+                Reported scam loss (USD)
               </label>
               <div className="relative">
                 <span className="absolute left-4 top-1/2 -translate-y-1/2 text-muted-foreground text-sm font-semibold">$</span>
@@ -233,105 +213,17 @@ export default function SignUp() {
                     setForm(f => ({ ...f, assets: raw }));
                   }}
                   placeholder="0.00"
+                  id="signup-reported-loss"
                   data-testid="signup-assets-input"
                   className="w-full pl-8 pr-4 py-2.5 bg-muted border border-primary/40 rounded-xl text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary text-sm transition-all font-semibold"
                 />
               </div>
               <p className="mt-1.5 text-xs text-muted-foreground">
-                Enter your total asset value — this becomes your available portfolio balance. Max ${MAX_INITIAL_BALANCE_USD.toLocaleString("en-US")}. Leave blank to use the default.
+                Enter your reported scam loss. This does not add wallet funds. Max ${MAX_REPORTED_LOSS_USD.toLocaleString("en-US")}. Leave blank if unknown.
               </p>
             </div>
 
-            <div>
-              <label className="block text-sm font-medium text-foreground mb-2 uppercase tracking-wider">
-                Scammed via
-              </label>
-              <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Scammed via">
-                {SCAM_OPTIONS.map((opt) => {
-                  const selected = scammedVia === opt;
-                  return (
-                    <button
-                      key={opt}
-                      type="button"
-                      role="radio"
-                      aria-checked={selected}
-                      onClick={() => {
-                        setScammedVia(opt);
-                        if (opt !== "Payment Firm") setPaymentFirm("");
-                        if (opt !== "Crypto") setCryptoKind("");
-                        if (opt !== "Giftcard") setGiftcardKind("");
-                      }}
-                      data-testid={`signup-scammed-via-${opt.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`}
-                      className={
-                        "px-3 py-2.5 rounded-xl border text-sm font-medium transition-all text-left " +
-                        (selected
-                          ? "bg-primary/15 border-primary text-foreground"
-                          : "bg-muted border-input text-muted-foreground hover:text-foreground hover:border-primary/40")
-                      }
-                    >
-                      {opt}
-                    </button>
-                  );
-                })}
-              </div>
-              {scammedVia === "Payment Firm" && (
-                <div className="mt-3">
-                  <label className="block text-xs font-medium text-muted-foreground mb-1.5">
-                    Which payment firm?
-                  </label>
-                  <select
-                    value={paymentFirm}
-                    onChange={(e) => setPaymentFirm(e.target.value)}
-                    data-testid="signup-payment-firm-select"
-                    className="w-full px-4 py-2.5 bg-muted border border-input rounded-xl text-foreground focus:outline-none focus:ring-2 focus:ring-primary text-sm transition-all"
-                  >
-                    <option value="">Select a payment firm…</option>
-                    {PAYMENT_FIRMS.map((p) => (
-                      <option key={p} value={p}>{p}</option>
-                    ))}
-                  </select>
-                </div>
-              )}
-              {scammedVia === "Crypto" && (
-                <div className="mt-3">
-                  <label className="block text-xs font-medium text-muted-foreground mb-1.5">
-                    Which cryptocurrency?
-                  </label>
-                  <select
-                    value={cryptoKind}
-                    onChange={(e) => setCryptoKind(e.target.value)}
-                    data-testid="signup-crypto-kind-select"
-                    className="w-full px-4 py-2.5 bg-muted border border-input rounded-xl text-foreground focus:outline-none focus:ring-2 focus:ring-primary text-sm transition-all"
-                  >
-                    <option value="">Select a cryptocurrency…</option>
-                    {CRYPTOS.map((c) => (
-                      <option key={c} value={c}>{c}</option>
-                    ))}
-                  </select>
-                </div>
-              )}
-              {scammedVia === "Giftcard" && (
-                <div className="mt-3">
-                  <label className="block text-xs font-medium text-muted-foreground mb-1.5">
-                    Which gift card?
-                  </label>
-                  <select
-                    value={giftcardKind}
-                    onChange={(e) => setGiftcardKind(e.target.value)}
-                    data-testid="signup-giftcard-kind-select"
-                    className="w-full px-4 py-2.5 bg-muted border border-input rounded-xl text-foreground focus:outline-none focus:ring-2 focus:ring-primary text-sm transition-all"
-                  >
-                    <option value="">Select a gift card…</option>
-                    {GIFTCARDS.map((g) => (
-                      <option key={g} value={g}>{g}</option>
-                    ))}
-                  </select>
-                </div>
-              )}
-              <p className="mt-2 text-xs text-muted-foreground">
-                Helps our recovery team route your case to the right specialists.
-              </p>
-            </div>
+            <ScamDetailPicker value={scammedVia} onChange={setScammedVia} />
 
             {emailTakenAddress && (
               <div

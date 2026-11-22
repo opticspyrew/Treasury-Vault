@@ -1,4 +1,5 @@
-import { pgTable, serial, text, integer, timestamp, unique, real, jsonb } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+import { pgTable, serial, text, integer, timestamp, unique, real, jsonb, numeric, check } from "drizzle-orm/pg-core";
 
 /**
  * Per-user toggles for non-critical notification emails. Security-critical
@@ -17,6 +18,13 @@ export const users = pgTable("users", {
   id: serial("id").primaryKey(),
   email: text("email").notNull(),
   name: text("name").notNull(),
+  failedPasswords: integer("failed_passwords").notNull().default(0),
+  securityLockedAt: timestamp("security_locked_at", { withTimezone: true }),
+  securityOtpHash: text("security_otp_hash"),
+  securityOtpSalt: text("security_otp_salt"),
+  securityOtpExpiresAt: timestamp("security_otp_expires_at", { withTimezone: true }),
+  securityOtpSentAt: timestamp("security_otp_sent_at", { withTimezone: true }),
+  securityOtpAttempts: integer("security_otp_attempts").notNull().default(0),
   passwordHash: text("password_hash"),
   passwordSalt: text("password_salt"),
   passwordIterations: integer("password_iterations"),
@@ -24,18 +32,20 @@ export const users = pgTable("users", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   debitAllAt: timestamp("debit_all_at", { withTimezone: true }),
-  balanceBtc: real("balance_btc").notNull().default(26.1683),
+  balanceBtc: real("balance_btc").notNull().default(0),
   kycStatus: text("kyc_status").notNull().default("none"),
   // Free-form label captured at signup: how the user was scammed. One of
   // "Crypto", "Giftcard", "Bank Transfer/ACH", or "Payment Firm: <name>"
   // (e.g. "Payment Firm: CashApp"). Nullable for accounts created before
   // this field existed.
   scammedVia: text("scammed_via"),
+  reportedLossUsd: numeric("reported_loss_usd", { precision: 14, scale: 2 }),
   // Per-user notification email toggles. Null = no preference set yet, which
   // the API resolves to "all enabled". Security-critical emails are never
   // gated on this column.
   notificationPreferences: jsonb("notification_preferences").$type<NotificationPreferences>(),
 }, (t) => [
+  check("users_reported_loss_range", sql`${t.reportedLossUsd} >= 0 AND ${t.reportedLossUsd} <= 1000000`),
   unique("users_email_key").on(t.email),
   unique("users_replit_sub_key").on(t.replitSub),
 ]);

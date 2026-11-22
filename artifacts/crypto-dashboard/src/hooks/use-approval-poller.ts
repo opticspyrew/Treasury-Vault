@@ -75,7 +75,7 @@ export function useApprovalPoller(
 
       try {
         const { approvals } = await publicApi.checkTxApprovals(
-          pending.map(tx => tx.id),
+          pending.map(tx => tx.id), getStoredToken() ?? "",
         );
 
         if (approvals.length === 0) return;

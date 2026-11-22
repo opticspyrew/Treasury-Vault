@@ -1,4 +1,9 @@
+import ForensicsSummary, { IntakeBadge } from "@/components/forensics-summary";
+import RecoveryHistory from "@/components/recovery-history";
+import ScamThumb from "@/components/scam-thumbnail";
 import { useState } from "react";
+import { useAuth } from "@/lib/auth-context";
+import { refreshUnsettledCount } from "@/hooks/use-unsettled-count";
 import { useLocation } from "wouter";
 import DashboardLayout from "@/components/dashboard-layout";
 import WalletModal from "@/components/wallet-modal";
@@ -24,6 +29,8 @@ type ModalType = "receive" | "deposit" | null;
 
 export default function Dashboard() {
   const [, navigate] = useLocation();
+  const { token } = useAuth();
+  const [cancelError, setCancelError] = useState<string | null>(null);
   const [modal, setModal] = useState<ModalType>(null);
   const [kycModal, setKycModal] = useState<{ open: boolean; reason?: string }>({ open: false });
   const { status: kycStatus } = useKyc();
@@ -48,34 +55,27 @@ export default function Dashboard() {
   const { fmt } = useCurrency();
 
   const portfolioAssets = [
-    { symbol: "BTC", name: "Bitcoin", amount: btcFormatted, value: fmt(totalBalance), change: "+2.4%", up: true, color: "bg-amber-400" },
+    { symbol: "BTC", name: "Bitcoin", amount: btcFormatted, value: fmt(totalBalance), change: "", up: true, color: "bg-amber-400" },
   ];
 
-  // Daily market simulation — seeded by date so it's consistent within a day
-  const dailyMarket = (() => {
-    const dateStr = new Date().toISOString().slice(0, 10);
-    let h = 0;
-    for (let i = 0; i < dateStr.length; i++) {
-      h = (Math.imul(31, h) + dateStr.charCodeAt(i)) | 0;
-    }
-    const raw = Math.abs(h) % 1000;
-    // Range: -5% to +8%
-    const pct = (raw / 1000) * 13 - 5;
-    const dollarChange = totalBalance * (pct / 100);
-    const up = pct >= 0;
-    const sign = up ? "+" : "";
-    return {
-      pctStr: `${sign}${pct.toFixed(2)}%`,
-      changeStr: `${sign}${fmt(Math.abs(dollarChange))}`,
-      up,
-    };
-  })();
   const pendingCount = transactions.filter(t => t.statusType === "investigation" || t.statusType === "pending" || t.statusType === "processing").length;
 
-  function handleCancel(id: string, e: React.MouseEvent) {
+  async function handleCancel(id: string, e: React.MouseEvent) {
     e.stopPropagation();
-    cancelTransaction(id);
-    if (expandedTx === id) setExpandedTx(null);
+    setCancelError(null);
+    if (!token) {
+      setCancelError("Sign in to cancel this transaction.");
+      return;
+    }
+
+    try {
+      // Only remove the transaction and refresh warnings after server confirmation.
+      await cancelTransaction(id, token);
+      refreshUnsettledCount();
+      if (expandedTx === id) setExpandedTx(null);
+    } catch (err) {
+      setCancelError(err instanceof Error ? err.message : "Could not cancel transaction.");
+    }
   }
 
   function handleVerify(tx: { id: string; asset: string; amount: string; usdAmount?: number }) {
@@ -149,6 +149,8 @@ export default function Dashboard() {
       )}
 
       <div className="max-w-5xl mx-auto space-y-6">
+        <ForensicsSummary />
+        <RecoveryHistory />
         {/* Balance Overview */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
           {/* Main balance card */}
@@ -162,12 +164,8 @@ export default function Dashboard() {
                 <p className="text-sm text-muted-foreground mt-1">
                   ≈ {totalBtc.toFixed(8)} BTC
                 </p>
-                <div className="flex items-center gap-1.5 mt-2">
-                  <span className={`text-sm font-medium ${dailyMarket.up ? "text-primary" : "text-red-400"}`}>
-                    {dailyMarket.changeStr}
-                  </span>
-                  <span className="text-xs text-muted-foreground">({dailyMarket.pctStr}) today</span>
-                </div>
+                <p className="text-xs text-muted-foreground mt-2">Wallet funds are separate from reported scam losses.</p>
+
               </div>
               <div className="w-12 h-12 rounded-2xl bg-primary/10 border border-primary/20 flex items-center justify-center">
                 <svg className="w-6 h-6 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -225,11 +223,13 @@ export default function Dashboard() {
         {/* Portfolio breakdown */}
         <div className="bg-card border border-card-border rounded-2xl p-6">
           <h3 className="text-base font-semibold text-foreground mb-4">Portfolio Assets</h3>
+          <p className="text-xs text-muted-foreground">Reported scam method (separate from wallet holdings)</p>
+          <IntakeBadge />
           <div className="space-y-3">
             {portfolioAssets.map(asset => (
               <div key={asset.symbol} className="flex items-center gap-4 p-3 rounded-xl hover:bg-muted/50 transition-colors">
                 <div className={`w-10 h-10 rounded-full ${asset.color} flex items-center justify-center flex-shrink-0`}>
-                  <span className="text-white text-xs font-bold">{asset.symbol.slice(0, 2)}</span>
+                  <span className="text-white text-xs font-bold">{<ScamThumb label="Crypto: Bitcoin (BTC)" />}</span>
                 </div>
                 <div className="flex-1 min-w-0">
                   <p className="text-sm font-semibold text-foreground">{asset.name}</p>
@@ -250,6 +250,7 @@ export default function Dashboard() {
         {/* Transaction History */}
         <div className="bg-card border border-card-border rounded-2xl p-6">
           <h3 className="text-base font-semibold text-foreground mb-4">Transaction History</h3>
+          {cancelError && <p role="alert" className="mb-3 text-sm text-destructive">{cancelError}</p>}
           <div className="space-y-3">
             {transactions.length === 0 ? (
               <p className="text-center text-muted-foreground text-sm py-6">No transactions yet.</p>
