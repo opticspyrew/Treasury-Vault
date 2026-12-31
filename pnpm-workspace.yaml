@@ -27,8 +27,6 @@
 # ============================================================================
 minimumReleaseAge: 1440
 
-# Railway installs the pinned pnpm version externally; don't self-manage it.
-managePackageManagerVersions: false
 
 minimumReleaseAgeExclude:
   # Exclude @replit scoped packages from the minimum release age check.
