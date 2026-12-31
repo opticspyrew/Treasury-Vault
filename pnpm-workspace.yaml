@@ -27,6 +27,9 @@
 # ============================================================================
 minimumReleaseAge: 1440
 
+# Railway installs the pinned pnpm version externally; don't create a pnpm boot document.
+pmOnFail: ignore
+
 minimumReleaseAgeExclude:
   # Exclude @replit scoped packages from the minimum release age check.
   # These are published by Replit and trusted — the supply-chain attack vector
