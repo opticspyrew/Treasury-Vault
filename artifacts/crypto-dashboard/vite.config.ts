@@ -57,17 +57,19 @@ export default defineConfig({
   build: {
     outDir: path.resolve(import.meta.dirname, "dist/public"),
     emptyOutDir: true,
+    chunkSizeWarningLimit: 1600,
+    sourcemap: false,
   },
   server: {
-  port,
-  host: "0.0.0.0",
-  allowedHosts: true,
-  proxy: {
-    "/api": {
-      target: "http://127.0.0.1:3000",
-      changeOrigin: true,
+    port,
+    host: "0.0.0.0",
+    allowedHosts: true,
+    proxy: {
+      "/api": {
+        target: "http://127.0.0.1:3000",
+        changeOrigin: true,
+      },
     },
-  },
   },
   preview: {
     port,
