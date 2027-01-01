@@ -29,7 +29,15 @@ app.listen(port, (err) => {
   logger.info({ port }, "Server listening");
 
   // Clear expired sessions on startup (best-effort).
-  void purgeExpiredSessions();
+  // Set SKIP_STARTUP_DB_CLEANUP=1 to prevent startup database cleanup.
+  if (process.env["SKIP_STARTUP_DB_CLEANUP"] !== "1") {
+    void purgeExpiredSessions().catch((err) => {
+      logger.warn({ err }, "purgeExpiredSessions failed (non-fatal)");
+    });
+  } else {
+    logger.info("Skipping startup session cleanup");
+  }
+
   void seedDefaultWallets();
 
   // Periodically prune throttle buckets to prevent memory growth.
