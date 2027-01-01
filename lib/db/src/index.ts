@@ -12,8 +12,10 @@ if (!process.env.DATABASE_URL) {
 
 export const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
+  // Railway Postgres uses a self-signed certificate. rejectUnauthorized: false
+  // is required for the connection to succeed in production.
   ssl: process.env.NODE_ENV === "production"
-    ? { rejectUnauthorized: true }
+    ? { rejectUnauthorized: false }
     : false,
 });
 
