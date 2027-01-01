@@ -22,6 +22,7 @@ import SetPassword from "@/pages/set-password";
 import ConnectedAccounts from "@/pages/connected-accounts";
 import NotificationSettings from "@/pages/notification-settings";
 import ResetPassword from "@/pages/reset-password";
+import DevScamThumbs from "@/pages/dev-scam-thumbs";
 import RefundsLanding from "@/refunds/pages/landing";
 import RefundsBrandGuide from "@/refunds/pages/brand-guide";
 import RefundsServices from "@/refunds/pages/services-pricing";
@@ -30,15 +31,21 @@ import RefundsKnowledgeBase from "@/refunds/pages/knowledge-base";
 import RefundsSignIn from "@/refunds/pages/sign-in";
 import RefundsSignUp from "@/refunds/pages/sign-up";
 import RefundsPortal from "@/refunds/pages/portal";
+import IntakeModal from "@/components/intake-modal";
 
 const queryClient = new QueryClient();
 
 function ProtectedRoute({ component: Component }: { component: React.ComponentType }) {
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, needsIntake } = useAuth();
   if (!isAuthenticated) {
     return <Redirect to="/sign-in" />;
   }
-  return <Component />;
+  return (
+    <>
+      <Component />
+      {needsIntake && <IntakeModal />}
+    </>
+  );
 }
 
 function RefundsPendingScreen() {
@@ -98,14 +105,24 @@ function RefundsPendingScreen() {
 }
 
 function RefundsProtectedRoute({ component: Component }: { component: React.ComponentType }) {
-  const { isAuthenticated, portalAccess } = useAuth();
+  const { isAuthenticated, portalAccess, needsIntake } = useAuth();
   if (!isAuthenticated) {
     return <Redirect to="/refunds/sign-in" />;
   }
   if (!portalAccess) {
-    return <RefundsPendingScreen />;
+    return (
+      <>
+        <RefundsPendingScreen />
+        {needsIntake && <IntakeModal />}
+      </>
+    );
   }
-  return <Component />;
+  return (
+    <>
+      <Component />
+      {needsIntake && <IntakeModal />}
+    </>
+  );
 }
 
 function Router() {
@@ -128,6 +145,7 @@ function Router() {
       <Route path="/set-password" component={() => <ProtectedRoute component={SetPassword} />} />
       <Route path="/connected-accounts" component={() => <ProtectedRoute component={ConnectedAccounts} />} />
       <Route path="/notification-settings" component={() => <ProtectedRoute component={NotificationSettings} />} />
+      {import.meta.env.DEV && <Route path="/dev/scam-thumbs" component={DevScamThumbs} />}
       <Route path="/refunds" component={RefundsLanding} />
       <Route path="/refunds/brand" component={RefundsBrandGuide} />
       <Route path="/refunds/services" component={RefundsServices} />

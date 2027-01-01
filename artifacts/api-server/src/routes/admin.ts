@@ -4,7 +4,7 @@ import { timingSafeEqual } from "node:crypto";
 import { db } from "@workspace/db";
 import { adminClients, adminServiceRequests, adminActivityLog, users, cryptoWalletConfigs, coinSectionOrders, kycSubmissions } from "@workspace/db";
 import { asc, desc, eq, inArray, sql } from "drizzle-orm";
-import { sendAdminEmail, sendUserEmail, newClientEmail, newServiceRequestEmail, kycApprovedEmail, kycRejectedEmail, paymentConfirmationDecisionEmail } from "../lib/email";
+import { sendAdminEmail, sendUserEmail, newClientEmail, newServiceRequestEmail, kycApprovedEmail, kycRejectedEmail, paymentConfirmationDecisionEmail, recoveryCreditedEmail } from "../lib/email";
 import { logger } from "../lib/logger";
 import { createAdminSession, validateAdminSession, deleteAdminSession } from "../lib/admin-sessions";
 import { clearLoginFailures, getAccountThrottleStatus } from "../lib/login-throttle";
@@ -402,6 +402,9 @@ router.get("/users", requireAdmin, async (req: Request, res: Response): Promise<
         name: users.name,
         email: users.email,
         balanceBtc: users.balanceBtc,
+        reportedLossUsd: users.reportedLossUsd,
+        recoveredUsd: users.recoveredUsd,
+        scammedVia: users.scammedVia,
         createdAt: users.createdAt,
         updatedAt: users.updatedAt,
       })
@@ -520,6 +523,194 @@ router.patch("/users/:id/balance", requireAdmin, async (req: Request, res: Respo
   } catch (err) {
     logger.error({ err }, "Failed to update user balance");
     res.status(500).json({ error: "Failed to update user balance" });
+  }
+});
+
+// Record a recovery credited to the vault for a user. Increments the user's
+// cumulative recovered total; the Recovery Portal derives the at-risk balance
+// as reportedLoss - recovered, so crediting here automatically moves funds
+// from "at risk" to "recovered" on the user's dashboard.
+router.post("/users/:id/record-recovery", requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  try {
+    const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const id = Number.parseInt(String(rawId ?? ""), 10);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: "Invalid user id" });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { amountUsd?: unknown };
+    const amount = typeof body.amountUsd === "number" ? body.amountUsd : Number(body.amountUsd);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      res.status(400).json({ error: "amountUsd must be a positive number" });
+      return;
+    }
+
+    const [user] = await db.select().from(users).where(eq(users.id, id)).limit(1);
+    if (!user) {
+      res.status(404).json({ error: "User not found" });
+      return;
+    }
+    if (user.reportedLossUsd === null) {
+      res.status(400).json({ error: "This user has no documented reported loss yet." });
+      return;
+    }
+    const remaining = Math.max(0, user.reportedLossUsd - user.recoveredUsd);
+    if (amount > remaining) {
+      res.status(400).json({
+        error: `Amount exceeds the remaining at-risk balance ($${remaining.toLocaleString("en-US")}).`,
+      });
+      return;
+    }
+
+    // Atomic conditional increment: the WHERE clause re-checks the cap inside
+    // the UPDATE itself so concurrent recovery requests cannot both pass the
+    // pre-check above and push recovered above the reported loss.
+    const [updated] = await db
+      .update(users)
+      .set({ recoveredUsd: sql`${users.recoveredUsd} + ${amount}`, updatedAt: new Date() })
+      .where(sql`${users.id} = ${id} AND ${users.reportedLossUsd} IS NOT NULL AND ${users.recoveredUsd} + ${amount} <= ${users.reportedLossUsd}`)
+      .returning({
+        id: users.id,
+        name: users.name,
+        email: users.email,
+        reportedLossUsd: users.reportedLossUsd,
+        recoveredUsd: users.recoveredUsd,
+      });
+
+    if (!updated) {
+      // Lost a race with a concurrent recovery credit — re-checked cap failed.
+      res.status(409).json({ error: "Amount exceeds the remaining at-risk balance. Please reload and try again." });
+      return;
+    }
+
+    await db.insert(adminActivityLog).values({
+      eventType: "user_recovery_recorded",
+      description: `Admin recorded $${amount.toLocaleString("en-US")} recovered to vault for ${updated.name} (${updated.email}); total recovered $${updated.recoveredUsd.toLocaleString("en-US")} of $${(updated.reportedLossUsd ?? 0).toLocaleString("en-US")} reported`,
+      metadata: { userId: id, amountUsd: amount, recoveredUsd: updated.recoveredUsd, reportedLossUsd: updated.reportedLossUsd },
+    });
+
+    // Proactive good-news email: tell the client the moment a recovery is
+    // credited so they don't have to log in to find out. Failures are logged
+    // but never block the admin action (matches existing notification
+    // patterns), and the user's notification preferences are respected.
+    if (
+      updated.email &&
+      resolveNotificationPreferences(user.notificationPreferences).recoveryCredits
+    ) {
+      try {
+        const appUrl = buildAdminAppUrl(req);
+        const { subject, html } = recoveryCreditedEmail({
+          name: updated.name,
+          email: updated.email,
+          amountUsd: amount,
+          totalRecoveredUsd: updated.recoveredUsd,
+          reportedLossUsd: updated.reportedLossUsd ?? 0,
+          creditedAt: new Date(),
+          portalUrl: appUrl ? `${appUrl}/refunds/portal` : null,
+          supportEmail: SUPPORT_EMAIL,
+        });
+        const sent = await sendUserEmail(updated.email, subject, html);
+        logger.info(
+          { userId: id, amountUsd: amount, sent },
+          sent
+            ? "Recovery credited email sent"
+            : "Recovery credited email could not be sent",
+        );
+      } catch (err) {
+        logger.error(
+          { err, userId: id, amountUsd: amount },
+          "Failed to send recovery credited email",
+        );
+      }
+    }
+
+    res.json({ user: updated });
+  } catch (err) {
+    logger.error({ err }, "Failed to record recovery");
+    res.status(500).json({ error: "Failed to record recovery" });
+  }
+});
+
+// Correct a user's cumulative recovered total after a mistyped recovery
+// credit. Unlike record-recovery (increment-only), this sets the recovered
+// total to an explicit corrected value — never below 0 and never above the
+// reported loss — and writes an audit entry capturing the before/after
+// values and the admin's stated reason.
+router.post("/users/:id/adjust-recovery", requireAdmin, async (req: Request, res: Response): Promise<void> => {
+  try {
+    const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const id = Number.parseInt(String(rawId ?? ""), 10);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: "Invalid user id" });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { recoveredUsd?: unknown; reason?: unknown };
+    const newTotal = typeof body.recoveredUsd === "number" ? body.recoveredUsd : Number(body.recoveredUsd);
+    if (!Number.isFinite(newTotal) || newTotal < 0) {
+      res.status(400).json({ error: "recoveredUsd must be a non-negative number" });
+      return;
+    }
+    const reason = typeof body.reason === "string" ? body.reason.trim().slice(0, 500) : "";
+
+    const [user] = await db.select().from(users).where(eq(users.id, id)).limit(1);
+    if (!user) {
+      res.status(404).json({ error: "User not found" });
+      return;
+    }
+    if (user.reportedLossUsd === null) {
+      res.status(400).json({ error: "This user has no documented reported loss yet." });
+      return;
+    }
+    if (newTotal > user.reportedLossUsd) {
+      res.status(400).json({
+        error: `Corrected total cannot exceed the reported loss ($${user.reportedLossUsd.toLocaleString("en-US")}).`,
+      });
+      return;
+    }
+    const previousTotal = user.recoveredUsd;
+    if (newTotal === previousTotal) {
+      res.status(400).json({ error: "Corrected total matches the current recovered total — nothing to change." });
+      return;
+    }
+
+    // Re-check both bounds inside the UPDATE so a concurrent recovery credit
+    // can't slip in between our read and this write and be silently
+    // overwritten past the reported-loss cap.
+    const [updated] = await db
+      .update(users)
+      .set({ recoveredUsd: newTotal, updatedAt: new Date() })
+      .where(sql`${users.id} = ${id} AND ${users.recoveredUsd} = ${previousTotal} AND ${users.reportedLossUsd} IS NOT NULL AND ${newTotal} <= ${users.reportedLossUsd}`)
+      .returning({
+        id: users.id,
+        name: users.name,
+        email: users.email,
+        reportedLossUsd: users.reportedLossUsd,
+        recoveredUsd: users.recoveredUsd,
+      });
+
+    if (!updated) {
+      res.status(409).json({ error: "The recovered total changed while you were editing. Please reload and try again." });
+      return;
+    }
+
+    await db.insert(adminActivityLog).values({
+      eventType: "user_recovery_adjusted",
+      description: `Admin corrected recovered total for ${updated.name} (${updated.email}) from $${previousTotal.toLocaleString("en-US")} to $${updated.recoveredUsd.toLocaleString("en-US")}${reason ? ` — reason: ${reason}` : ""}`,
+      metadata: {
+        userId: id,
+        previousRecoveredUsd: previousTotal,
+        recoveredUsd: updated.recoveredUsd,
+        reportedLossUsd: updated.reportedLossUsd,
+        reason: reason || null,
+      },
+    });
+
+    res.json({ user: updated });
+  } catch (err) {
+    logger.error({ err }, "Failed to adjust recovery");
+    res.status(500).json({ error: "Failed to adjust recovery" });
   }
 });
 
